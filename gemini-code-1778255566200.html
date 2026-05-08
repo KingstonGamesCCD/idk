@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stickman Royale</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #1a1a1a; font-family: 'Segoe UI', sans-serif; color: white; }
+        canvas { display: block; background: #87CEEB; }
+        
+        /* UI Screens */
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+        .menu-panel { pointer-events: auto; background: rgba(0,0,0,0.9); padding: 30px; border-radius: 20px; border: 3px solid #3498db; text-align: center; min-width: 300px; }
+        
+        /* Customization */
+        .color-picker { display: flex; gap: 10px; justify-content: center; margin: 15px 0; }
+        .dot { width: 30px; height: 30px; border-radius: 50%; cursor: pointer; border: 2px solid white; }
+        
+        /* Buttons */
+        button { background: #2ecc71; border: none; padding: 15px 40px; color: white; font-size: 20px; border-radius: 10px; cursor: pointer; font-weight: bold; margin-top: 20px; }
+        button:hover { background: #27ae60; }
+        
+        #status-overlay { position: absolute; top: 20px; font-size: 24px; font-weight: bold; text-shadow: 2px 2px #000; }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+
+<div id="ui-layer">
+    <div id="main-menu" class="menu-panel">
+        <h1>STICKMAN ROYALE</h1>
+        <canvas id="previewCanvas" width="100" height="120" style="background: #333; border-radius: 10px;"></canvas>
+        <p>Customize Color:</p>
+        <div class="color-picker" id="pickers"></div>
+        <button id="btn-play">ENTER LOBBY</button>
+    </div>
+
+    <div id="status-overlay"></div>
+    
+    <div id="round-over" class="menu-panel hidden">
+        <h1 id="round-title">ROUND OVER!</h1>
+        <p id="elim-text"></p>
+        <h2 id="timer-text">Next round in...</h2>
+    </div>
+</div>
+
+<canvas id="gameCanvas"></canvas>
+
+<script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-app.js"></script>
+<script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-database.js"></script>
+
+<script>
+    // --- Firebase Setup ---
+    const firebaseConfig = {
+        apiKey: "AIzaSyBunoQ_AvkHZyG6Q27XH7AHUNk2LrpfCq0",
+        databaseURL: "https://plantsvszombies-a4c6b-default-rtdb.firebaseio.com",
+    };
+    firebase.initializeApp(firebaseConfig);
+    const db = firebase.database();
+
+    // --- Game Constants & State ---
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const pCanvas = document.getElementById('previewCanvas');
+    const pCtx = pCanvas.getContext('2d');
+    canvas.width = window.innerWidth; canvas.height = window.innerHeight;
+
+    const myId = "Ply_" + Math.random().toString(36).substr(2, 4);
+    let myColor = "#000000";
+    let gameState = "MENU"; // MENU, LOBBY, PLAYING, ELIMINATED, WINNER
+    let globalMatch = { players: {}, status: "waiting", winnersCount: 5, time: 0 };
+    let obstacles = [];
+
+    // --- Audio Engine (Simplified) ---
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    function beep(f, d) {
+        const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+        o.frequency.value = f; o.connect(g); g.connect(audioCtx.destination);
+        g.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + d);
+        o.start(); o.stop(audioCtx.currentTime + d);
+    }
+
+    // --- Customization ---
+    const colors = ["#000000", "#e74c3c", "#3498db", "#f1c40f", "#9b59b6", "#e67e22"];
+    const pickerDiv = document.getElementById('pickers');
+    colors.forEach(c => {
+        const d = document.createElement('div'); d.className = 'dot'; d.style.background = c;
+        d.onclick = () => { myColor = c; drawPreview(); };
+        pickerDiv.appendChild(d);
+    });
+
+    function drawStickman(context, x, y, color, isMe=false) {
+        context.strokeStyle = color; context.lineWidth = 4; context.lineCap = "round";
+        context.beginPath();
+        context.arc(x + 10, y + 10, 8, 0, Math.PI * 2); // Head
+        context.moveTo(x + 10, y + 18); context.lineTo(x + 10, y + 35); // Body
+        context.moveTo(x, y + 25); context.lineTo(x + 20, y + 25); // Arms
+        context.moveTo(x + 10, y + 35); context.lineTo(x, y + 50); // Leg L
+        context.moveTo(x + 10, y + 35); context.lineTo(x + 20, y + 50); // Leg R
+        context.stroke();
+    }
+
+    function drawPreview() {
+        pCtx.clearRect(0,0,100,120);
+        drawStickman(pCtx, 40, 30, myColor);
+    }
+    drawPreview();
+
+    // --- Networking ---
+    const matchRef = db.ref('royale/match');
+    const playerRef = db.ref('royale/players/' + myId);
+
+    document.getElementById('btn-play').onclick = () => {
+        gameState = "LOBBY";
+        document.getElementById('main-menu').classList.add('hidden');
+        playerRef.set({ id: myId, color: myColor, x: 0, y: 0, state: "waiting", finished: false });
+        playerRef.onDisconnect().remove();
+    };
+
+    matchRef.on('value', snap => {
+        const val = snap.val();
+        if(val) {
+            globalMatch = val;
+            updateUI();
+            if(globalMatch.status === "playing" && gameState === "LOBBY") startRound();
+        }
+    });
+
+    const allPlayersRef = db.ref('royale/players');
+    let playersList = {};
+    allPlayersRef.on('value', snap => {
+        playersList = snap.val() || {};
+        const count = Object.keys(playersList).length;
+        
+        // Host logic (first player)
+        if(Object.keys(playersList)[0] === myId) {
+            handleHostLogic(count);
+        }
+    });
+
+    function handleHostLogic(count) {
+        if(globalMatch.status === "waiting" && count >= 2) { // Set to 6 for real use
+            let cd = 3;
+            const timer = setInterval(() => {
+                matchRef.update({ status: "starting", time: cd });
+                cd--;
+                if(cd < 0) {
+                    clearInterval(timer);
+                    matchRef.update({ status: "playing", winnersCount: Math.max(1, count - 1), seed: Math.random() });
+                }
+            }, 1000);
+        }
+    }
+
+    // --- Game Logic ---
+    const player = { x: 50, y: 300, vx: 0, vy: 0, w: 20, h: 50, grounded: false };
+    const keys = {};
+
+    function startRound() {
+        gameState = "PLAYING";
+        player.x = 50; player.y = 300;
+        // Generate a very long obby
+        obstacles = [{x: 0, y: 550, w: 400, h: 50, type: 'ground'}];
+        let lx = 400;
+        for(let i=0; i<30; i++) {
+            obstacles.push({x: lx + 100, y: 550 - (Math.random()*150), w: 150, h: 30, type: 'ground'});
+            lx += 300;
+        }
+        obstacles.push({x: lx + 100, y: 200, w: 100, h: 1000, type: 'finish'});
+    }
+
+    function updateUI() {
+        const overlay = document.getElementById('status-overlay');
+        const pCount = Object.keys(playersList).length;
+        
+        if(globalMatch.status === "waiting") overlay.innerText = `WAITING FOR PLAYERS ${pCount}/6`;
+        else if(globalMatch.status === "starting") overlay.innerText = `STARTING IN ${globalMatch.time}`;
+        else if(globalMatch.status === "playing") {
+            const finishedCount = Object.values(playersList).filter(p => p.finished).length;
+            overlay.innerText = `QUALIFIED: ${finishedCount} / ${globalMatch.winnersCount}`;
+            
+            if(finishedCount >= globalMatch.winnersCount) endRound();
+        }
+    }
+
+    function endRound() {
+        if(gameState === "ROUND_OVER") return;
+        const myData = playersList[myId];
+        const wasEliminated = !myData.finished;
+        gameState = "ROUND_OVER";
+        
+        document.getElementById('round-over').classList.remove('hidden');
+        document.getElementById('elim-text').innerText = wasEliminated ? "YOU WERE ELIMINATED!" : "QUALIFIED!";
+        
+        let cd = 10;
+        const itv = setInterval(() => {
+            document.getElementById('timer-text').innerText = `Next round in... ${cd}`;
+            cd--;
+            if(cd < 0) {
+                clearInterval(itv);
+                location.reload(); // Reset for simplicity
+            }
+        }, 1000);
+    }
+
+    function loop() {
+        ctx.clearRect(0,0,canvas.width, canvas.height);
+        
+        if(gameState === "PLAYING") {
+            // Physics
+            if(keys['d']) player.vx += 0.8; if(keys['a']) player.vx -= 0.8;
+            player.vx *= 0.8; player.vy += 0.6;
+            player.x += player.vx; player.y += player.vy;
+
+            player.grounded = false;
+            obstacles.forEach(o => {
+                if(player.x < o.x + o.w && player.x + 20 > o.x && player.y < o.y + o.h && player.y + 50 > o.y) {
+                    if(o.type === 'finish' && !player.finished) {
+                        player.finished = true;
+                        playerRef.update({ finished: true });
+                        beep(440, 0.2);
+                    } else if(player.vy > 0) {
+                        player.y = o.y - 50; player.vy = 0; player.grounded = true;
+                    }
+                }
+            });
+
+            if(player.y > canvas.height) { player.x = 50; player.y = 300; }
+            if(keys['w'] && player.grounded) { player.vy = -12; player.grounded = false; beep(300, 0.1); }
+
+            playerRef.update({ x: player.x, y: player.y });
+
+            // Render
+            ctx.save();
+            ctx.translate(-player.x + 100, 0);
+            obstacles.forEach(o => {
+                ctx.fillStyle = o.type === 'finish' ? '#2ecc71' : '#444';
+                ctx.fillRect(o.x, o.y, o.w, o.h);
+            });
+            
+            Object.values(playersList).forEach(p => {
+                drawStickman(ctx, p.x, p.y, p.color);
+            });
+            ctx.restore();
+        }
+        requestAnimationFrame(loop);
+    }
+
+    window.onkeydown = e => keys[e.key.toLowerCase()] = true;
+    window.onkeyup = e => keys[e.key.toLowerCase()] = false;
+    loop();
+
+</script>
+</body>
+</html>
